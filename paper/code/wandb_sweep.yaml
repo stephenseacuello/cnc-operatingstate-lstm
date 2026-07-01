@@ -1,0 +1,50 @@
+# W&B Bayesian Hyperparameter Sweep for BiLSTM-Attention
+# CNC Operating State Classification — ASME IMECE 2026
+#
+# Usage:
+#   wandb sweep wandb_sweep.yaml
+#   wandb agent <SWEEP_ID>
+
+command:
+  - ${env}
+  - python3
+  - ${program}
+  - ${args_no_hyphens}
+program: wandb_sweep_runner.py
+method: bayes
+metric:
+  name: val_accuracy
+  goal: maximize
+
+parameters:
+  hidden_dim:
+    values: [32, 64, 128, 256]
+  n_layers:
+    values: [1, 2, 3]
+  dropout:
+    distribution: uniform
+    min: 0.1
+    max: 0.5
+  learning_rate:
+    distribution: log_uniform_values
+    min: 1e-4
+    max: 1e-2
+  batch_size:
+    values: [32, 64, 128]
+  optimizer:
+    values: ["adamw", "adam", "sgd"]
+  weight_decay:
+    distribution: log_uniform_values
+    min: 1e-6
+    max: 1e-2
+  window_size:
+    values: [50, 100, 150]
+  stride:
+    values: [25, 50]
+
+run_cap: 150
+
+early_terminate:
+  type: hyperband
+  min_iter: 10
+  eta: 3

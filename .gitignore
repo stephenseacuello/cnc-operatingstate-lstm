@@ -1,0 +1,47 @@
+# ── Python ───────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# ── Weights & Biases local cache (run logs, not needed to reproduce) ──
+paper/code/wandb/
+wandb/
+
+# ── OS / editor cruft ────────────────────────────────────
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ── LaTeX build artifacts ────────────────────────────────
+*.aux
+*.log
+*.out
+*.blg
+*.bbl
+*.toc
+*.synctex.gz
+*.fdb_latexmk
+*.fls
+# keep the compiled manuscript PDF and the shim proxy files out of the way
+paper/*_proxy.*
+paper/siunitx.sty.STUB_BAK
+
+# ── Scratch ──────────────────────────────────────────────
+/tmp/
+*.tmp
+
+# ── Private / confidential (NOT for a public release) ────
+# Peer-review materials and agent/session state must never be published.
+.claude/
+CNC_BiLSTM-Attention_Peer-Review_193236.md
+paper/CNC_Reviewer_Response.*
+paper/extended_abstract.*
+
+# ── Non-study data ───────────────────────────────────────
+# Unlabeled pre-study test recordings (March 2025); not part of the
+# 125-recording dataset used in the paper.
+sensor_data/archive/

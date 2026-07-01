@@ -1,0 +1,21 @@
+# CNC Operating State Classification — ASME IMECE 2026
+# GPU machine requirements
+#
+# Install: pip install -r requirements.txt
+
+# Core ML
+torch>=2.0.0
+numpy>=1.24.0
+pandas>=2.0.0
+scikit-learn>=1.3.0
+scipy>=1.11.0
+
+# Visualization (for generating paper figures)
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# Hyperparameter optimization
+wandb>=0.16.0
+
+# Utilities
+tqdm>=4.65.0

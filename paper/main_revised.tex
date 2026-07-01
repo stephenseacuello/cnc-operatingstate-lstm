@@ -1,0 +1,497 @@
+%% ASME Conference Paper - asmeconf class
+%% Compile on Overleaf (asmeconf pre-installed) or install from CTAN
+%% Use pdfLaTeX or LuaLaTeX
+%%
+\documentclass[balance,colorlinks]{asmeconf}
+
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{siunitx}
+\DeclareSIUnit{\inch}{in}
+\usepackage{enumitem}
+\usepackage{float}
+
+\hypersetup{
+  pdftitle  = {Desktop CNC Milling Machine Operating State Classification Using Inertial Vibration Data and BiLSTM-Attention},
+  pdfauthor = {Stephen S. Eacuello},
+  pdfkeywords = {Machine Learning, Condition Based Monitoring, Vibration, Sensors, Machining Processes, Artificial Intelligence, Structural Health Monitoring},
+}
+
+%%% Paper number assigned by conference organizers - update when received
+\ConfName{ASME 2026 International Mechanical Engineering\\ Congress and Exposition}
+\PaperNo{IMECE2026-193236}
+\PaperTitle{Desktop CNC Milling Machine Operating State Classification Using Inertial Vibration Data and BiLSTM-Attention}
+
+\SetAuthors{Stephen S. Eacuello\affil{1}\CorrespondingAuthor{seacuello@uri.edu}}
+\SetAffiliation{1}{Department of Industrial Systems Engineering, University of Rhode Island, Kingston, RI 02881}
+
+\begin{document}
+
+\maketitle
+
+%% ============================================================================
+%% ABSTRACT (ASME: <200 words, italicized automatically by class)
+%% ============================================================================
+\begin{abstract}
+Real-time operating state awareness is a prerequisite for condition monitoring and predictive maintenance on CNC machine tools, yet commercial vibration monitoring systems cost \$5{,}000--\$15{,}000. This paper presents a low-cost alternative: a \$30 Arduino Nano 33 BLE Sense with an onboard LSM9DS1 inertial measurement unit captures six-channel acceleration and angular velocity at \SI{9.5}{\hertz} from a CoastRunner CR-1 desktop mill. A bidirectional LSTM network with self-attention pooling classifies five operating states---Off, Idle, Engraving, End~Milling, and Deep End~Milling---directly from raw 100-step sliding windows. Under 5-fold stratified cross-validation the BiLSTM-Attention model (536{,}069 parameters) achieves \SI{99.11}{\percent} accuracy (macro F1 = 0.9911). Recording-aware GroupKFold cross-validation confirms \SI{98.40}{\percent} accuracy with no within-recording leakage, while a 1D~CNN reaches \SI{99.47}{\percent}. Attention-weight visualization and permutation importance reveal that $z$-axis channels---capturing spindle-axis dynamics and cutting forces---dominate classification, consistent with machining physics. INT8-quantized ONNX inference runs in \SI{2.58}{\milli\second} per window, providing $2{,}000{\times}$ real-time headroom. Because all leading models exceed \SI{99}{\percent} under benign conditions, we additionally stress-test the benchmark along data-scarcity and noise axes; under aggressive additive noise the attention-based recurrent model degrades far more gracefully than the handcrafted-feature classifiers, identifying a concrete regime in which the learned representation is advantageous. These results demonstrate that an inexpensive IMU coupled with an attention-based recurrent network delivers accurate, interpretable, and noise-robust state classification, establishing a practical foundation for real-time condition monitoring on desktop-scale CNC platforms.
+\end{abstract}
+
+%% ============================================================================
+%% NOMENCLATURE
+%% ============================================================================
+\begin{nomenclature}
+\entry{$a_x, a_y, a_z$}{Three-axis accelerometer readings (\si{g})}
+\entry{$\omega_x, \omega_y, \omega_z$}{Three-axis gyroscope readings (\si{\degree\per\second})}
+\entry{LSTM}{Long Short-Term Memory}
+\entry{FFT}{Fast Fourier Transform}
+\entry{PSD}{Power Spectral Density}
+\entry{W\&B}{Weights \& Biases}
+\entry{t-SNE}{t-Distributed Stochastic Neighbor Embedding}
+\entry{CNC}{Computer Numerical Control}
+\entry{IMU}{Inertial Measurement Unit}
+\entry{RPM}{Revolutions Per Minute}
+\entry{DOC}{Depth of Cut}
+\entry{HSS}{High-Speed Steel}
+\entry{CV}{Cross-Validation}
+\entry{SNR}{Signal-to-Noise Ratio}
+\entry{ONNX}{Open Neural Network Exchange}
+\entry{OEE}{Overall Equipment Effectiveness}
+\entry{MES}{Manufacturing Execution System}
+\entry{DMA}{Direct Memory Access}
+\end{nomenclature}
+
+%% ============================================================================
+%% 1  INTRODUCTION
+%% ============================================================================
+\section{Introduction}
+
+Computer Numerical Control (CNC) machines are fundamental to precision manufacturing across industries from consumer goods to aerospace~\cite{tnani2022smart}. Process disturbances---tool chatter, wear, or improper cutting parameters---degrade part quality, damage equipment, and pose safety risks~\cite{ragnoli2024condition}. Industry~4.0 architectures~\cite{lee2015cyber} demand intelligent condition monitoring that can classify machine operating states without manual threshold tuning or domain-specific feature engineering.
+
+This paper presents a complete pipeline for desktop CNC state classification from raw inertial vibration data. A low-cost Arduino Nano 33 BLE Sense microcontroller with an onboard LSM9DS1 inertial measurement unit (IMU), mounted on the spindle housing, captures six-channel acceleration and angular velocity. A bidirectional LSTM with self-attention classifies five states directly from sliding windows, eliminating handcrafted features while providing built-in temporal interpretability for process diagnostics.
+
+The primary contributions of this paper are:
+\begin{enumerate}[nosep]
+  \item A complete, low-cost inertial vibration testbed for desktop CNC state monitoring.
+  \item A BiLSTM-Attention architecture for multi-channel machining vibration time series.
+  \item Bayesian hyperparameter search over 148 configurations using Weights~\&~Biases.
+  \item Comparative evaluation against five baselines with corrected cross-validated statistical tests.
+  \item A stress-test protocol---low-data and low-SNR sweeps across all model families---that reveals where the models diverge once benign-condition accuracy saturates above \SI{99}{\percent}.
+  \item Robustness characterization: noise tolerance (SNR 10--30\,dB), learning curves, and INT8 quantization.
+  \item Sensor modality ablation and interpretability analysis via attention weights, entropy, permutation importance, and t-SNE.
+\end{enumerate}
+
+%% ============================================================================
+%% 2  LITERATURE REVIEW
+%% ============================================================================
+\section{Literature Review}
+
+\subsection{Classical and Unsupervised Approaches}
+CNC fault detection has traditionally relied on frequency-domain vibration analysis with manually tuned thresholds~\cite{alghassi2020machine}, requiring domain expertise that does not generalize across machines. When labeled data is unavailable, unsupervised methods such as CUAD-Mo~\cite{lorenti2022cuadmo} offer anomaly scoring with root-cause attribution. With labels, classical supervised classifiers (SVM, Random Forest) achieve strong accuracy~\cite{sharma2020chatter} but depend on handcrafted feature engineering that must be redesigned per fault type.
+
+\subsection{Deep Learning Approaches}
+Deep learning bypasses manual feature design by learning discriminative representations directly from raw or minimally processed sensor data~\cite{zhao2019deep}. Kim et al.~\cite{kim2022ssa} deployed a convolutional autoencoder on an edge device for classifying abnormal CNC data. Gubernatorov and Gavrilenkov~\cite{gubernatorov2024cnn} applied a deep CNN to spectral accelerometer inputs for gearbox fault detection, achieving high accuracy but requiring FFT preprocessing.
+
+\subsection{LSTM and Recurrent Networks}
+Machining data is inherently sequential, making recurrent architectures a natural fit: the LSTM cell~\cite{hochreiter1997lstm} addresses vanishing gradients, and bidirectional variants~\cite{graves2005bilstm} capture past and future context. Li et al.~\cite{li2022lstm} used an LSTM autoencoder with transfer learning for chatter detection; Shi et al.~\cite{shi2024multisensor} demonstrated multi-sensor LSTM fusion; and Khan et al.~\cite{khan2025predictive} deployed autoencoder-based maintenance on low-cost MPU6050 IMU data. Attention~\cite{bahdanau2015attention,luong2015attention} and the Transformer~\cite{vaswani2017attention,wen2023transformersurvey} are now standard for sequence modeling, and deep models on raw vibration signals retain strong noise robustness~\cite{zhang2017antinoise}. We adopt a simpler additive attention layer over a BiLSTM encoder for temporal interpretability at edge-deployable cost. While complementary modalities (motor current~\cite{jamshidi2022tool}, acoustic emission, force/torque~\cite{teti2010machining}) can help, accelerometers offer a favorable cost-to-information trade-off; this work uses a single six-axis IMU.
+
+\subsection{Research Gap}
+Despite substantial progress, several gaps persist. First, most CNC monitoring studies rely on industrial-grade accelerometers or multi-sensor fusion rigs costing thousands of dollars, leaving the viability of sub-\$50 consumer IMUs largely unexplored for state classification. Second, evaluation protocols rarely account for within-recording temporal overlap: sliding-window cross-validation can inflate accuracy when windows from the same recording appear in both train and test folds, yet recording-aware splits (e.g., GroupKFold) are seldom reported. Third, interpretability is often limited to post-hoc saliency maps; integrated attention mechanisms that reveal \emph{when} within a time window the model makes its decision are uncommon in the machining literature. This work addresses all three gaps simultaneously: a single low-cost IMU, dual window-level and recording-aware evaluation, and built-in attention-weight interpretability.
+
+This single-sensor study is the deliberate counterpoint to our prior multimodal work~\cite{eacuello2026multimodal}, which fused six distributed sensors across modalities for a nine-class toolpath-and-condition task using a cross-modal denoising attention encoder. Where that study asked how best to \emph{fuse} many sensors, the present work asks the opposite question---how far a single sub-\$50 inertial unit can go \emph{alone} for operating-state classification---and is built on an independently collected dataset. The two efforts are complementary points on the cost--capability spectrum for low-cost CNC monitoring.
+
+%% ============================================================================
+%% 3  EXPERIMENTAL SETUP
+%% ============================================================================
+\section{Experimental Setup}
+
+\subsection{Testbed Hardware}
+The testbed consists of a CoastRunner CR-1 three-axis desktop CNC milling machine ($89 \times 242 \times \SI{79}{\milli\meter}$ work volume, 1{,}500--\SI{8000}{RPM} VFD spindle, GRBL controller, \SI{19}{\kilogram}). An Arduino Nano 33 BLE Sense with an onboard STMicroelectronics LSM9DS1 nine-degree-of-freedom IMU is mounted on the spindle housing as close to the cutting tool as mechanically feasible, maximizing vibration signal-to-noise ratio. The IMU provides three-axis acceleration ($\pm 4$\,g full scale) and three-axis angular velocity ($\pm 2000$\,\si{\degree\per\second} full scale). Although the LSM9DS1 supports a native output data rate of \SI{119}{\hertz}, serial communication overhead in the Arduino firmware reduces the effective logging rate to approximately \SI{9.53}{\hertz} (500 samples over ${\sim}\SI{52}{\second}$), placing the Nyquist frequency near \SI{4.8}{\hertz}. Each recording session collects 500 time-stamped six-channel samples and streams them via USB serial to a host PC. The blocking \texttt{Serial.println()} call in the firmware loop dominates cycle time, reducing throughput from the native \SI{119}{\hertz} ODR to \SI{9.53}{\hertz}. All experiments used 6061-T6 aluminum workpieces secured in a custom-machined vise. Figure~\ref{fig:setup} shows the desktop mill and the tooling/workpiece configuration.
+
+\begin{figure}[htb]
+  \centering
+  \begin{subfigure}[b]{0.49\columnwidth}
+    \centering
+    \includegraphics[height=2.7cm]{figures/Picture1.png}
+    \caption{CR-1 mill}\label{fig:setup-a}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.49\columnwidth}
+    \centering
+    \includegraphics[height=2.7cm]{figures/Picture2.jpg}
+    \caption{Spindle and tooling}\label{fig:setup-b}
+  \end{subfigure}
+  \caption{Experimental testbed. (a)~CAD of the CoastRunner CR-1 desktop mill. (b)~Spindle and tool cutting the 6061-T6 workpiece in the vise; the Arduino/LSM9DS1 IMU is spindle-mounted, with $z$ along the spindle/plunge axis and $x$--$y$ in the horizontal table plane.}
+  \label{fig:setup}
+\end{figure}
+
+\subsection{Sensor Coordinate Frame}
+Because inertial measurements depend strongly on sensor location and orientation, we fix the IMU rigidly to the spindle housing with its sensitive axes aligned to the machine's Cartesian frame. The IMU $z$-axis is parallel to the spindle rotation axis---the vertical plunge and depth-of-cut direction---so that $a_z$ captures axial linear vibration and $\omega_z$ captures torsional motion about the tool axis, the components most directly excited by cutting forces. The $x$- and $y$-axes lie in the horizontal plane of table travel ($x$ along the long traverse, $y$ along the cross traverse). This physical alignment is what gives the $z$-axis channels their physical meaning and underlies their dominance in the importance and ablation analyses (Secs.~5.3--5.4); the spindle and tooling that define this frame are shown in Fig.~\ref{fig:setup}.
+
+\subsection{Operating Conditions}
+Five operating states were defined with controlled cutting parameters using a \SI{0.25}{\inch} two-flute HSS end mill or a \SI{0.005}{\inch} HSS engraving bit, both at \SI{8000}{RPM}. Table~\ref{tab:conditions} summarizes the experimental conditions.
+
+\begin{table}[htb]
+\caption{Experimental operating conditions.}
+\label{tab:conditions}
+\centering
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{State} & \textbf{Tool} & \textbf{Feed} & \textbf{DOC}\\
+\midrule
+Off        & --- & --- & --- \\
+Idle       & Engr.\ bit, $\frac{1}{8}$\,in shank & --- & --- \\
+Engraving  & Engr.\ bit, $\frac{1}{8}$\,in shank & 3\,ipm & 0.010\,in \\
+End Mill   & $\frac{1}{4}$\,in 2-fl.\ HSS       & 3\,ipm & 0.020\,in \\
+Deep Mill  & $\frac{1}{4}$\,in 2-fl.\ HSS       & 3\,ipm & 0.100\,in \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Collection}
+Each operating state was recorded over 25 sessions of approximately one minute each, yielding 125 total recordings. Sessions were collected in randomized order across multiple days to mitigate temporal confounds (e.g., ambient temperature drift, tool wear progression). Between recording sessions, the spindle was stopped and the G-code program was re-initialized to ensure each session began from a cold-start condition; for cutting states, the tool was re-homed and the workpiece re-zeroed to introduce realistic positioning variability. A single operator performed all sessions to control for behavioral variance. Each session produces 500 consecutive six-channel time steps ($a_x, a_y, a_z, \omega_x, \omega_y, \omega_z$)---$12{,}500$ time steps per class and $62{,}500$ across all five classes ($375{,}000$ individual sensor readings). Figure~\ref{fig:signals} shows representative raw signals for each state, confirming visually distinguishable vibration signatures.
+
+The quiescent Off trace occasionally contains an isolated single-sample spike in the $\omega_z$ (gyroscope-$z$) channel (Fig.~\ref{fig:signals}). This impulse has a remarkably constant magnitude (${\approx}15.4$\,\si{\degree\per\second}, range \numrange{14.8}{15.9}\,\si{\degree\per\second}) and appears in roughly \SI{30}{\percent} of recordings (38 of 125) spread across \emph{all} operating states---not only the inactive ones---at random mid-recording time steps. Because the machine is physically stationary in the Off state yet the spike still occurs, and the accelerometer channels remain flat throughout (per-channel s.d.\ ${<}0.02$\,g), it is not machine motion, ambient vibration, or a sensor warm-up effect. Its single-sample width (immediate neighbors return to ${\sim}0$\,\si{\degree\per\second}), near-constant amplitude, and state-independent occurrence identify it as an occasional corrupted gyroscope register read under the blocking serial loop---a digital data-acquisition artifact rather than a physical signal. It does not affect classification: the attention pooling for quiescent states is near-uniform (Sec.~5.4) and averages the lone impulse to negligible weight, the Off class is recognized with perfect recall (Table~\ref{tab:classreport}), and a one-sample median (Hampel) filter removes the glitch entirely if a cleaner stream is desired.
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/sensor_signals.pdf}
+  \caption{Raw six-channel IMU signals for each operating state. Each subplot shows the first 200 time steps of a representative recording. Off and Idle exhibit low-amplitude noise; Engraving shows high-frequency oscillations from the engraving bit; End~Mill and Deep~Mill produce progressively larger vibration amplitudes due to increased depth of cut. The sporadic single-sample $\omega_z$ spike sometimes visible in the quiescent Off/Idle traces is a gyroscope readout artifact (see text), not machine motion.}
+  \label{fig:signals}
+\end{figure}
+
+Welch PSD analysis of the $a_z$ channel (Fig.~\ref{fig:psd}) shows that each cutting state excites a distinct low-frequency structural resonance within the \SI{4.8}{\hertz} Nyquist band, while Off is spectrally flat and Idle nearly so---showing only a faint component orders of magnitude below the cutting-state peaks. These peaks are not tooth-passing or spindle-rotation frequencies (which lie well above Nyquist) but machine-frame modes excited by different cutting-force magnitudes and directions---the engraving bit's shallow scratching excites different modes than the end mill's deeper radial engagement. These class-specific signatures explain both the high accuracy and the noise robustness (Sec.~5.1): broadband noise raises the spectral floor without obscuring the narrow resonance peaks that carry class-discriminative information.
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fft_psd.pdf}
+  \caption{Welch PSD of the $a_z$ channel (one representative recording per state). Each cutting state excites a distinct low-frequency structural mode within the \SI{4.8}{\hertz} Nyquist band; Off is spectrally flat and Idle nearly so. Tooth-passing and spindle dynamics lie above Nyquist and are unresolved at the \SI{9.53}{\hertz} rate.}
+  \label{fig:psd}
+\end{figure}
+
+\paragraph{Impact of the Sampling Rate on the Results.}
+The \SI{9.53}{\hertz} effective rate (Nyquist \SI{4.8}{\hertz}) is low for machining vibration analysis and bounds what the system can observe. High-frequency phenomena central to chatter and tool-wear diagnosis---tooth-passing excitation (a two-flute mill at \SI{8000}{RPM} produces a fundamental near \SI{267}{\hertz}), spindle-bearing tones, and tool--workpiece contact resonances---lie far above the Nyquist limit and are therefore \emph{not} represented in the data. The classification reported here consequently rests on low-frequency structural-mode energy and broadband amplitude differences rather than on these high-frequency signatures. Two consequences follow for interpreting the results. First, the near-perfect accuracy reflects the strong low-frequency separability of five \emph{coarse} operating states and should not be read as evidence that finer, high-frequency-dependent fault modes are detectable at this rate. Second, any energy above \SI{4.8}{\hertz} that aliases into the observed band does so consistently across recordings of the same state, so it cannot manufacture artificial class separation---it can only add a fixed, class-correlated bias that the GroupKFold evaluation (Sec.~5.2) already accounts for. Crucially, this is a firmware constraint, not a hardware one (Sec.~5.5): the LSM9DS1 natively streams at \SI{119}{\hertz}, at which tooth-passing sub-harmonics and structural resonances up to \SI{60}{\hertz} would become observable, enabling the chatter and progressive-wear detection that the present rate precludes.
+
+%% ============================================================================
+%% 4  MODEL ARCHITECTURE
+%% ============================================================================
+\section{Model Architecture}
+
+\subsection{Bidirectional LSTM with Self-Attention}
+The classification model is a bidirectional LSTM with self-attention pooling, implemented in PyTorch. Raw six-channel IMU readings are segmented into overlapping sliding windows of $T = 100$ time steps with stride 50~\cite{bagnall2017great}, each spanning approximately \SI{10.5}{\second} at the \SI{9.53}{\hertz} effective sampling rate. Each window passes through $L$ stacked bidirectional LSTM layers with hidden dimension $H$, producing hidden states $\mathbf{h}_t \in \mathbb{R}^{2H}$ for $t = 1, \dots, T$.
+
+A learned attention vector $\mathbf{w} \in \mathbb{R}^{2H}$ computes scalar attention scores:
+\begin{equation}\label{eq:attention}
+  \alpha_t = \frac{\exp(\mathbf{w}^\top \mathbf{h}_t)}{\sum_{k=1}^{T} \exp(\mathbf{w}^\top \mathbf{h}_k)},
+\end{equation}
+and the context vector is formed as
+\begin{equation}\label{eq:context}
+  \mathbf{c} = \sum_{t=1}^{T} \alpha_t\, \mathbf{h}_t.
+\end{equation}
+
+Here $\mathbf{w}$ is realized as a single bias-free linear layer ($\mathbb{R}^{2H}\!\to\!\mathbb{R}$), initialized with PyTorch's default (Kaiming-uniform) scheme and learned jointly with all other network parameters by backpropagation under the cross-entropy objective; it uses no separate pre-training or auxiliary attention loss. No layer normalization or intermediate projection is applied to the context vector $\mathbf{c}$: it passes directly through dropout (rate $p$) and a single fully connected layer ($2H\!\to\!5$) followed by softmax to yield class probabilities. Training minimizes cross-entropy loss with AdamW and $\ell_2$ weight decay, using cosine annealing with warm restarts and gradient clipping at 1.0.
+
+\subsection{Training Protocol}
+Sliding-window segmentation ($T{=}100$, stride~50) converts the 62{,}500 raw time steps into 1{,}125 windows (225 per class, perfectly balanced). Two evaluation protocols are employed: (1)~a stratified 70/10/20 train/validation/test split for hyperparameter optimization (Sec.~4.3), and (2)~5-fold stratified cross-validation with per-channel z-score normalization fitted on training data only for the final comparison (Sec.~5.1). Early stopping (patience~15 on validation loss) prevents overfitting, retaining the lowest-loss checkpoint; the full-capacity model (seed~42) converges within 20 epochs with no train--validation divergence.
+
+\subsection{Hyperparameter Optimization}
+Bayesian hyperparameter optimization was conducted using Weights~\&~Biases (W\&B), completing 148 of 150 budgeted runs with Hyperband early termination. The search space spanned nine dimensions: learning rate ($10^{-4}$--$10^{-2}$, log-uniform), batch size $\{32, 64, 128\}$, hidden dimension $H$ (32--256), LSTM layers $L$ (1--3), dropout $p$ (0.1--0.5), optimizer $\{$Adam, AdamW, SGD$\}$, weight decay ($10^{-6}$--$10^{-2}$, log-uniform), window size $\{50, 100, 150\}$, and stride $\{25, 50\}$. Of the 148 completed configurations, 77 achieved \SI{100}{\percent} validation accuracy, indicating a broad basin of near-optimal hyperparameters. The best configuration ($H{=}128$, $L{=}2$, $p{=}0.3$, AdamW, lr$=10^{-3}$, batch size 64) was selected for the full cross-validation study in Table~\ref{tab:comparison}. High-performing configurations clustered around AdamW/Adam optimizers with learning rates near $10^{-3}$ and hidden dimensions 32--128.
+
+\paragraph{Window Size Sensitivity.}
+The sweep explored $T \in \{50, 100, 150\}$. All 16 runs with $T{=}100$ achieved \SI{100}{\percent} validation accuracy, while $T{=}150$ (132 runs) averaged \SI{98.64}{\percent} ($\sigma{=}\SI{5.06}{pp}$) and $T{=}50$ averaged \SI{79.64}{\percent}. The $T{=}100$ window (${\approx}\SI{10.5}{\second}$ at the effective \SI{9.53}{\hertz} rate) captures several complete cutting-force oscillation cycles; shorter windows lack temporal context and longer ones introduce intra-window state variability.
+
+%% ============================================================================
+%% 5  RESULTS AND DISCUSSION
+%% ============================================================================
+\section{Results and Discussion}
+
+\subsection{Baseline Comparison}
+Five baseline classifiers were evaluated under identical cross-validation conditions. Two classical models---Random Forest~\cite{breiman2001random} (200 trees) and SVM with RBF kernel ($C{=}10$)---operated on 48 handcrafted statistical and frequency-domain features (mean, variance, skewness, kurtosis, RMS, peak-to-peak, dominant FFT frequency, and spectral energy per channel). Three deep learning baselines---a three-layer 1D~CNN, a vanilla BiLSTM without attention, and a Transformer encoder ($d{=}64$, 2 layers, 4 heads, learnable positional encoding, global average pooling)---operated on the same raw sliding windows as the proposed model. All models used per-channel z-score normalization fitted on training data only. Table~\ref{tab:comparison} summarizes the results.
+
+\begin{table}[htb]
+\caption{Model comparison (5-fold stratified CV). Classical models use 48 handcrafted features; deep learning models use raw windows with per-channel z-score normalization.}
+\label{tab:comparison}
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & \textbf{Acc.\ (\%)} & \textbf{F1 (\%)} & \textbf{Params}\\
+\midrule
+Random Forest    & $99.82{\pm}0.22$ & $99.82{\pm}0.22$ & N/A \\
+SVM (RBF)        & $99.82{\pm}0.22$ & $99.82{\pm}0.22$ & N/A \\
+1D CNN           & $99.82{\pm}0.36$ & $99.82{\pm}0.36$ & 37{,}477 \\
+Transformer Enc. & $99.73{\pm}0.36$ & $99.73{\pm}0.36$ & 77{,}317 \\
+Vanilla BiLSTM   & $96.98{\pm}1.91$ & $96.94{\pm}1.95$ & 10{,}565 \\
+BiLSTM-Attn ($H{=}32$) & $98.76{\pm}0.86$ & $98.75{\pm}0.88$ & 10{,}629 \\
+\textbf{BiLSTM-Attn ($H{=}128$)} & $\mathbf{99.11{\pm}0.80}$ & $\mathbf{99.11{\pm}0.80}$ & 536{,}069 \\
+\midrule
+Ensemble (LSTM+TF) & $99.64{\pm}0.33$ & $99.64{\pm}0.33$ & 613{,}386 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All top models exceed \SI{99}{\percent}, confirming that the five operating states produce highly separable vibration signatures. The corrected resampled $t$-test~\cite{nadeau2003inference,dietterich1998approximate} found no pairwise comparison reaching significance at $\alpha{=}0.05$ (lowest $p{=}0.20$), indicating that performance differences are not statistically distinguishable at the current sample size.
+
+Self-attention provides a measurable benefit: BiLSTM-Attn ($H{=}32$) achieves \SI{98.76}{\percent} versus \SI{96.98}{\percent} for vanilla BiLSTM (+\SI{1.78}{pp}). A probability-averaged BiLSTM+Transformer ensemble reaches \SI{99.64}{\percent} $\pm$ \SI{0.33}{pp}---the lowest variance---demonstrating complementarity between recurrent and pure-attention representations. Multi-seed evaluation (seeds 42, 123, 2025) yielded \SI{99.56}{\percent}, \SI{99.56}{\percent}, and \SI{100.00}{\percent}, confirming low initialization sensitivity.
+
+Because these differences are not statistically distinguishable, we do \emph{not} claim that BiLSTM-Attention is the most accurate model on this benchmark: under benign conditions it is statistically tied with far simpler classifiers, and the 1D~CNN is nominally higher under recording-aware evaluation (Sec.~5.2). The case for the attention-based recurrent model is instead a deployment case, resting on three factors. (1)~It operates directly on raw sensor windows, eliminating the 48-descriptor handcrafted feature pipeline that must be re-engineered per fault type. (2)~Attention weights (Sec.~5.4) provide per-window temporal interpretability, letting operators inspect \emph{why} a classification was made. (3)~Most concretely, the learned representation is markedly more robust to measurement noise than the handcrafted-feature classifiers: the stress tests below (Table~\ref{tab:stress}, Fig.~\ref{fig:stress}) show the BiLSTM-Attention retaining well-above-chance accuracy at noise levels where the Random Forest and SVM collapse to near chance. The broader expectation that learned representations transfer more readily to unseen conditions than fixed feature sets~\cite{zhao2019deep} we treat as a \emph{hypothesis}: the architecture-dependent generalization gap under GroupKFold (Sec.~5.2) is consistent with it, but a definitive test requires cross-machine data (Sec.~6).
+
+\paragraph{Model Divergence Under Stress.}
+The statistical tie above is a property of the \emph{benign} operating regime, not of the models. Because every leading classifier exceeds \SI{99}{\percent} on clean, abundant data, the benchmark cannot by itself separate them. We therefore stress the task along two deployment-relevant axes---training-data scarcity and measurement noise---re-evaluating all seven model families under the same 5-fold splits (Table~\ref{tab:stress}, Fig.~\ref{fig:stress}). The two axes expose opposite weaknesses. Under \emph{data scarcity}, the classical Random Forest is remarkably efficient---\SI{99.4}{\percent} accuracy from only \SI{5}{\percent} of the training windows---and the convolutional, Transformer, and SVM models also hold above \SI{95}{\percent}, whereas the recurrent (LSTM-based) models, including the BiLSTM-Attention, degrade most steeply (to \SIrange{65}{69}{\percent}), reflecting their greater hunger for data. Under \emph{measurement noise} the ordering reverses sharply: the handcrafted-feature SVM collapses to the \SI{20}{\percent} chance floor by \SI{10}{dB} SNR (already down to \SI{30}{\percent} at \SI{20}{dB}) and the Random Forest falls to \SI{42.9}{\percent} at \SI{10}{dB} and near chance by \SI{5}{dB}, as additive noise corrupts the summary statistics they depend on, whereas the recurrent models---and the BiLSTM-Attention ($H{=}128$) most of all---retain the highest accuracy at the heavier noise levels (\SI{10}{dB} and below): \SI{96.0}{\percent} at \SI{10}{dB} and \SI{80.5}{\percent} at \SI{5}{dB}, versus \SIrange{20}{75}{\percent} for the others, with attention providing a consistent margin over the vanilla BiLSTM---the discriminative low-frequency structural modes survive broadband contamination (Sec.~3.2), which the recurrent encoder exploits across the whole window rather than through noise-sensitive aggregate features. This is the concrete regime in which the attention-based recurrent representation earns its place: not higher benign accuracy, but graceful degradation under the noisy conditions of a production shop floor. These sweeps use the same window-level cross-validation as Table~\ref{tab:comparison}, so the absolute accuracies inherit its mild within-recording optimism; the relative ordering across model families---the point of the experiment---does not depend on it.
+
+\begin{table}[htb]
+\caption{Model divergence under stress: 5-fold CV accuracy (\%) at the clean baseline, under severe data scarcity (5\% of training windows), and under heavy additive noise (10 and \SI{0}{dB} SNR; chance ${=}\SI{20}{\percent}$). Recurrent models are weakest under scarcity but strongest under noise; the proposed BiLSTM-Attention ($H{=}128$) is the most noise-robust at \SI{10}{dB} SNR and below.}
+\label{tab:stress}
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model} & \textbf{Clean} & \textbf{5\% data} & \textbf{10\,dB} & \textbf{0\,dB}\\
+\midrule
+Random Forest          & 99.82 & \textbf{99.38} & 42.93 & 26.40 \\
+SVM (RBF)              & 99.82 & 95.82 & 20.00 & 20.00 \\
+1D CNN                 & 99.82 & 96.36 & 68.62 & 27.20 \\
+Transformer Enc.       & 99.73 & 95.73 & 77.07 & 41.69 \\
+Vanilla BiLSTM         & 96.98 & 64.62 & 90.84 & 43.82 \\
+BiLSTM-Attn ($H{=}32$) & 98.76 & 65.96 & 94.31 & 48.98 \\
+\textbf{BiLSTM-Attn ($H{=}128$)} & 99.11 & 69.16 & \textbf{96.00} & \textbf{50.31} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[htb]
+  \centering
+  \includegraphics[width=\textwidth]{figures/stress_tests.pdf}
+  \caption{Model divergence under stress (5-fold CV). (a)~As training data shrinks, the classical Random Forest and the convolutional/Transformer/SVM models stay above \SI{95}{\percent}, while the recurrent (LSTM-based) models---including the BiLSTM-Attention---degrade most steeply. (b)~As measurement noise increases, the ordering reverses: handcrafted-feature classifiers (SVM, Random Forest) collapse toward the \SI{20}{\percent} chance floor, while the raw-input recurrent models---the BiLSTM-Attention ($H{=}128$) in particular---degrade most gracefully.}
+  \label{fig:stress}
+\end{figure*}
+
+\paragraph{Comparison with Prior Work.}
+Direct numerical comparison with related studies is complicated by differences in task, sensor modality, and protocol. The \SI{99.11}{\percent} result is nonetheless broadly consistent with prior CNC monitoring work---e.g., Sharma et al.~\cite{sharma2020chatter} ($>$\SI{95}{\percent}, SVM on vibration/acoustic features), Gubernatorov and Gavrilenkov~\cite{gubernatorov2024cnn} (deep CNN on spectral inputs), and Kim et al.~\cite{kim2022ssa} (convolutional autoencoder on industrial accelerometers)---though all require FFT/handcrafted preprocessing or higher-bandwidth sensors, and Khan et al.~\cite{khan2025predictive} target anomaly detection rather than multi-class classification. Because such accuracies are not directly comparable, Table~\ref{tab:priorwork} instead situates the studies by \emph{capability profile} (sensor cost, raw-vs-handcrafted input, recording-aware evaluation, built-in interpretability)---where the present work's combination is distinctive.
+
+\begin{table*}[htb]
+\caption{Capability-profile comparison with representative prior CNC/vibration monitoring studies. ``Input'' distinguishes handcrafted features from raw signals; ``Rec.-aware eval.'' indicates whether recording-grouped generalization is reported; ``Interpretability'' indicates a built-in interpretability mechanism. Accuracies are omitted as task and protocol differences make them non-comparable (see text).}
+\label{tab:priorwork}
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{Study} & \textbf{Sensor / modality} & \textbf{Input} & \textbf{Rec.-aware eval.} & \textbf{Interpretability}\\
+\midrule
+Sharma~\cite{sharma2020chatter}                & Vibration + acoustic     & Handcrafted & No           & No \\
+Gubernatorov~\cite{gubernatorov2024cnn}        & Accelerometer (FFT)      & Handcrafted & No           & No \\
+Kim~\cite{kim2022ssa}                          & Industrial accelerometer & Raw         & No           & No \\
+Khan~\cite{khan2025predictive}                 & MPU6050 IMU              & Raw         & No           & No \\
+Ours, multimodal~\cite{eacuello2026multimodal} & Six fused sensors        & Raw         & CV ablation  & Attention \\
+\textbf{This work}                             & Single IMU (\$30)        & Raw         & GroupKFold   & Attention \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Computational Cost.}
+Table~\ref{tab:cost} summarizes computational resources. SVM achieves the fastest inference (\SI{0.17}{\milli\second}); among deep models, the 1D~CNN (\SI{2.05}{\milli\second}) and Transformer (\SI{4.02}{\milli\second}) offer the best latency--accuracy trade-off. The BiLSTM-Attention requires \SI{42.7}{\milli\second} on CPU---reducible to \SI{2.58}{\milli\second} via INT8 ONNX---well within the \SI{5.25}{\second} window arrival interval.
+
+\begin{table}[htb]
+\caption{Computational cost per model (single fold, CPU inference).}
+\label{tab:cost}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Model} & \textbf{Train (s)} & \textbf{Inf.\ (ms)} & \textbf{Mem (MB)} \\
+\midrule
+Random Forest     & 0.5  & 76.4 & --- \\
+SVM (RBF)         & 0.04 & 0.17 & --- \\
+1D CNN            & 7.7  & 2.05 & 0.14 \\
+Vanilla BiLSTM    & 6.7  & 19.7 & 0.04 \\
+BiLSTM-Attn (H=32)  & 3.5  & 18.7 & 0.04 \\
+Transformer Enc.  & 11.8 & 4.02 & 0.29 \\
+BiLSTM-Attn (H=128) & 8.8  & 42.7 & 2.04 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Inference Latency and INT8 Quantization.}
+On an NVIDIA GPU, single-window inference takes $\SI{1.35}{\milli\second} \pm \SI{0.52}{\milli\second}$. For edge deployment, the model was exported to ONNX and benchmarked on an x86-64 CPU: FP32 inference requires $\SI{2.84}{\milli\second} \pm \SI{0.25}{\milli\second}$ ($18.7{\times}$ faster than PyTorch CPU). INT8 dynamic quantization~\cite{jacob2018quantization} compresses the model from \SI{2099}{KB} to \SI{545}{KB} ($3.85{\times}$) while preserving \SI{100}{\percent} accuracy and reducing latency to $\SI{2.58}{\milli\second} \pm \SI{0.21}{\milli\second}$. At the \SI{9.53}{\hertz} effective rate with stride~50, a new window arrives every \SI{5.25}{\second}, providing over $2{,}000{\times}$ real-time headroom.
+
+\subsection{Per-Class Performance}
+Table~\ref{tab:classreport} presents the per-class precision, recall, and F1 score for the full-capacity BiLSTM-Attention ($H{=}128$, $L{=}2$), evaluated on a held-out \SI{20}{\percent} test set (seed~42, 70/10/20 split).
+
+\begin{table}[htb]
+\caption{Per-class classification report (BiLSTM-Attn $H{=}128$, seed~42 test set).}
+\label{tab:classreport}
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Class} & \textbf{Precision} & \textbf{Recall} & \textbf{F1} & \textbf{Support}\\
+\midrule
+Engraving    & 1.00 & 1.00 & 1.00 & 45 \\
+Off          & 1.00 & 1.00 & 1.00 & 45 \\
+Idle         & 1.00 & 1.00 & 1.00 & 45 \\
+End Mill     & 1.00 & 0.98 & 0.99 & 46 \\
+Deep Mill    & 0.98 & 1.00 & 0.99 & 45 \\
+\midrule
+Macro Avg    & 1.00 & 1.00 & 1.00 & 226 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Off, Idle, and Engraving are classified perfectly. The principal confusion lies between End~Mill and Deep~Mill, which share tool geometry and spindle speed but differ only in depth of cut (\SI{0.020}{\inch} vs.\ \SI{0.100}{\inch}). The confusion matrix (Fig.~\ref{fig:cm}) confirms off-diagonal entries are concentrated in this pair.
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/cm_tsne.pdf}
+  \caption{(a)~Normalized confusion matrix (\% recall) aggregated across 5-fold CV: Off and Idle are classified perfectly, with sparse misclassification concentrated among the cutting states. (b)~t-SNE of BiLSTM-Attention context vectors $\mathbf{c}$; all five classes form well-separated clusters, End~Mill and Deep~Mill closest.}
+  \label{fig:cm}\label{fig:tsne}
+\end{figure}
+
+\paragraph{Group-Aware Cross-Validation.}
+Overlapping sliding windows from the same recording can appear in both training and test folds, creating within-recording leakage. To quantify this effect, all seven models were re-evaluated using \emph{GroupKFold} ($k{=}5$), holding out all windows from 25 complete recordings (5 per class) per fold. Table~\ref{tab:groupkfold} presents the results.
+
+\begin{table}[htb]
+\caption{GroupKFold (recording-level holdout) comparison. All models evaluated under identical 5-fold recording-grouped CV.}
+\label{tab:groupkfold}
+\centering
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Model} & \textbf{Accuracy (\%)} & \textbf{Macro F1 (\%)} \\
+\midrule
+1D CNN              & $99.47 \pm 0.65$ & $99.47 \pm 0.65$ \\
+Transformer Enc.    & $99.29 \pm 0.92$ & $99.29 \pm 0.92$ \\
+Random Forest       & $99.02 \pm 1.39$ & $99.03 \pm 1.37$ \\
+BiLSTM-Attn ($H{=}32$)  & $98.84 \pm 0.92$ & $98.84 \pm 0.92$ \\
+SVM (RBF)           & $98.58 \pm 0.95$ & $98.57 \pm 0.95$ \\
+\textbf{BiLSTM-Attn ($H{=}128$)} & $\mathbf{98.40 \pm 1.79}$ & $\mathbf{98.39 \pm 1.80}$ \\
+Vanilla BiLSTM      & $97.96 \pm 1.37$ & $97.94 \pm 1.39$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The BiLSTM-Attention ($H{=}128$) achieves $\SI{98.40}{\percent} \pm \SI{1.79}{\percent}$ under GroupKFold---a \SI{0.71}{pp} decrease from window-level CV---with residual confusion concentrated among cutting states. The 1D~CNN (\SI{99.47}{\percent}) and Transformer (\SI{99.29}{\percent}) degrade least, the 1D~CNN emerging as the top performer; the BiLSTM-Attention nonetheless retains the interpretability and raw-input advantages of Sec.~5.1. The modest drop across all families confirms the signal is robust to recording-level generalization, not merely an artifact of within-recording overlap.
+
+The architecture-dependent gap is informative: the BiLSTM-Attention drops \SI{0.71}{pp} from window-level to GroupKFold versus \SI{0.35}{pp} for the 1D~CNN and \SI{0.44}{pp} for the Transformer. Recurrent models carry hidden state across the full window and can memorize recording-specific amplitude envelopes or drift that vary \emph{across} recordings, whereas the convolutional model's local receptive fields learn short-range, recording-agnostic motifs; the Transformer is intermediate. The larger BiLSTM also shows higher GroupKFold variance ($\pm\SI{1.79}{pp}$ vs.\ $\pm\SI{0.92}{pp}$ for $H{=}32$), consistent with overparameterization amplifying recording-level overfitting. Where baseline vibration shifts between recordings (tool changes, fixture adjustments, thermal drift), a convolutional or compact recurrent architecture may generalize more robustly.
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.74\columnwidth]{figures/learning_curve.pdf}
+  \caption{5-fold CV accuracy vs.\ training-data fraction (BiLSTM-Attention, $H{=}128$); performance plateaus at \SI{60}{\percent} of available data. The comparative behavior of all model families under data scarcity and additive noise---including the proposed model's noise robustness, consistent with the narrow class-specific spectral modes of Sec.~3.2---is characterized in Sec.~5.1 (Table~\ref{tab:stress}, Fig.~\ref{fig:stress}).}
+  \label{fig:learncurve}
+\end{figure}
+
+\paragraph{Learning Curve.}
+Even with only \SI{20}{\percent} of training data (162 windows), the model achieves \SI{97.69}{\percent} accuracy, rising to \SI{99.11}{\percent} at \SI{60}{\percent}---matching the full-data result (Fig.~\ref{fig:learncurve}). The plateau beyond \SI{60}{\percent} suggests that the current dataset captures sufficient class variability.
+
+\subsection{Sensor Modality Ablation Study}
+To quantify the contribution of each sensor channel, the full-capacity BiLSTM-Attention model ($H{=}128$, $L{=}2$) was retrained under six channel configurations using 5-fold stratified cross-validation. Table~\ref{tab:ablation} presents the results.
+
+\begin{table}[htb]
+\caption{Sensor modality ablation study (BiLSTM-Attn $H{=}128$, 5-fold CV with z-score normalization).}
+\label{tab:ablation}
+\centering
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Configuration} & \textbf{\#Ch} & \textbf{Accuracy (\%)} \\
+\midrule
+No $a_z$ (remove z-accel) & 5 & $99.47 \pm 0.33$ \\
+Accelerometer only       & 3 & $99.38 \pm 0.22$ \\
+All 6 channels           & 6 & $99.11 \pm 0.80$ \\
+Z-axes only ($a_z$, $\omega_z$) & 2 & $98.84 \pm 0.92$ \\
+$a_z$ only               & 1 & $94.93 \pm 3.75$ \\
+Gyroscope only           & 3 & $94.58 \pm 2.34$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All configurations retaining at least three accelerometer channels exceed \SI{99}{\percent}. Removing $a_z$ yields the highest accuracy (\SI{99.47}{\percent}), and accelerometer-only (\SI{99.38}{\percent}) slightly exceeds the full six-channel result, suggesting mild gyroscope redundancy. Accelerometer substantially outperforms gyroscope-only (\SI{99.38}{\percent} vs.\ \SI{94.58}{\percent}). The two $z$-axis channels alone achieve \SI{98.84}{\percent}, demonstrating spindle-axis dominance, while single-channel $a_z$ captures \SI{94.93}{\percent} but with higher variance (s.d.\ \SI{3.75}{pp} vs.\ \SI{0.80}{pp}).
+
+The counterintuitive improvement from removing $a_z$ reflects a bias--variance trade-off: although permutation importance ranks $a_z$ second (Sec.~5.4), the other five channels already encode sufficient cutting-direction information, so in a 1{,}125-window dataset the sixth correlated channel adds capacity without proportional gain and amplifies variance (s.d.\ \SI{0.80}{pp}$\to$\SI{0.33}{pp} upon removal).
+
+\subsection{Attention-Weight and Interpretability Analysis}
+Figure~\ref{fig:attnheat} visualizes the learned attention weights (Eq.~\ref{eq:attention}) overlaid on raw $a_z$ for one window per class. The model attends to physically meaningful time steps: high-frequency oscillation peaks for Engraving, large vibration amplitudes for End~Mill and Deep~Mill, and uniformly across quiescent Off/Idle signals. This confirms that attention captures temporal cutting dynamics rather than static statistics.
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/attention_heatmap.pdf}
+  \caption{Attention weights $\alpha_t$ (blue shading, right axis) overlaid on raw $a_z$ signal (gray, left axis) for one representative window per class. The model attends to physically relevant time steps: vibration transients in cutting states and uniformly across quiescent states.}
+  \label{fig:attnheat}
+\end{figure}
+
+Permutation-based channel importance (Fig.~\ref{fig:importance}, 10 repeats per channel) reveals that $z$-axis channels dominate: $\omega_z$ causes a ${\sim}\SI{49}{pp}$ accuracy drop and $a_z$ a ${\sim}\SI{32}{pp}$ drop, far exceeding other channels (${\leq}\SI{7}{pp}$). While the accelerometer modality is more informative \emph{as a group} (Sec.~5.3), the single most critical channel is $\omega_z$, encoding spindle-axis rotational dynamics. The two $z$-axis channels provide complementary linear and rotational information, consistent with the z-axes-only ablation (\SI{98.84}{\percent}).
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.72\columnwidth]{figures/feature_importance.pdf}
+  \caption{Permutation-based channel importance for the full-capacity model ($H{=}128$, $L{=}2$; 10 repeats per channel). The $z$-axis channels (Gyro~Z, Accel~Z) dominate, far exceeding the others.}
+  \label{fig:importance}
+\end{figure}
+
+\paragraph{Attention Entropy.}
+We computed the normalized Shannon entropy $H/H_{\max}$ ($H_{\max}{=}\ln T$) of the attention distributions. The spectrum is physically interpretable: Off ($0.995$), Idle ($0.999$), and Engraving ($0.999$) show near-uniform attention---the quiescent states lack salient time steps, and the engraving bit produces steady high-frequency oscillation with no transients to localize---whereas End~Mill ($0.973$) and Deep~Mill ($0.984$) show the most focused attention, concentrating on intermittent tool-engagement bursts. The mechanism thus adapts its pooling to each class's temporal structure rather than applying a fixed pattern. For deployment, per-window entropy can serve as a lightweight confidence indicator: abnormally high entropy for a window classified as a cutting state may flag an uncertain prediction for operator review.
+
+\paragraph{Learned Representations.}
+Two-dimensional t-SNE~\cite{vandermaaten2008tsne} projections of the context vectors $\mathbf{c}$ (Fig.~\ref{fig:tsne}) show well-separated clusters for all five classes, with End~Mill and Deep~Mill the closest pair---consistent with their shared tool geometry and the confusion matrix (Fig.~\ref{fig:cm}). Engraving forms a distinct cluster despite overlapping End~Mill in amplitude range, indicating that the BiLSTM captures temporal waveform shape beyond simple amplitude statistics.
+
+
+
+\subsection{Practical Deployment Considerations}
+In production, the Arduino node streams over USB to a local edge device (e.g., Raspberry Pi) running the INT8 ONNX model (${<}\SI{3}{\milli\second}$/window); state transitions trigger OEE logging, idle-time alerts, or MES integration. At ${\approx}\$30$ versus \$5{,}000--\$15{,}000 for commercial vibration-monitoring packages, reliable discrete state classification is achievable at two orders of magnitude lower cost, albeit with narrower bandwidth.
+
+\subsection{Limitations}
+Several limitations warrant discussion.
+
+\emph{Dataset size and benchmark saturation.} The corpus of 1{,}125 windows is small by deep learning standards, though tight confidence intervals (${\leq}\SI{0.80}{pp}$ s.d.), multi-seed stability, and perfect class balance support reliability. The uniformly high benign-condition accuracy reflects the strong separability of these five \emph{coarse} operating states rather than overfitting or within-recording leakage: it survives recording-aware GroupKFold (Sec.~5.2), holds across three random seeds, and---as the stress tests (Sec.~5.1) confirm---marks a genuinely easy regime that nonetheless separates the model families sharply once training data or SNR is reduced. Finer, fault-level discrimination would require both degraded-condition data and the higher bandwidth discussed below.
+
+\emph{Generalizability.} Data was collected on a single machine with one workpiece material and one tool per class; cross-machine and cross-material validation remain open (Sec.~6). The \SI{9.53}{\hertz} sampling rate and its impact on the results are analyzed in Sec.~3.2; as noted there, the limit is a firmware constraint---the LSM9DS1 natively streams at \SI{119}{\hertz}---recoverable via interrupt-driven or DMA transmission, after which the present pipeline transfers directly to higher-rate data with only a window-size adjustment.
+
+\emph{Evaluation.} The \SI{0.71}{pp} window-level-to-GroupKFold gap (Sec.~5.2) indicates only mild within-recording optimism; this study addresses state classification, not fault detection.
+
+%% ============================================================================
+%% 6  FUTURE WORK
+%% ============================================================================
+\section{Future Work}
+
+Several directions can extend this work.
+
+\emph{Expanded fault taxonomy and cross-machine transfer.} Incorporating degraded conditions (progressive tool wear, chatter onset, bearing faults) would enable true anomaly detection. A concrete next step is a cross-machine transfer study---training on the CR-1 and evaluating on a second desktop mill with the same IMU---which the GroupKFold results (Sec.~5.2) predict convolutional features will survive best.
+
+\emph{Higher-bandwidth acquisition.} Recovering the native \SI{119}{\hertz} rate via firmware optimization (Sec.~5.5) would extend resolvable frequencies to \SI{60}{\hertz}, capturing chatter- and wear-relevant resonances; a MEMS microphone or current sensor would add complementary high-frequency information.
+
+\emph{On-device inference.} The INT8 ONNX model (\SI{545}{KB}) is microcontroller-compatible; pruning and distillation could fit it within \SI{256}{KB} SRAM (STM32, ESP32) via TensorFlow Lite Micro~\cite{david2021tflm}.
+
+\emph{Broader applications.} State labels can feed OEE dashboards, maintenance schedulers, digital twins, and manufacturing-cybersecurity monitoring.
+
+%% ============================================================================
+%% 7  CONCLUSION
+%% ============================================================================
+\section{Conclusion}
+
+This paper presented a low-cost inertial vibration monitoring system for classifying five operating states of a desktop CNC milling machine using a BiLSTM with self-attention. The model achieves \SI{99.11}{\percent} accuracy under 5-fold stratified CV and \SI{98.40}{\percent} under recording-aware GroupKFold, degrades gracefully under heavy noise (\SI{96.0}{\percent} at \SI{10}{dB} SNR, versus near-chance for the handcrafted-feature baselines), and is data-efficient (plateau at \SI{60}{\percent} of training data). Several baselines match this benign-condition accuracy---no pairwise difference is statistically significant---but stress testing along data-scarcity and noise axes shows the attention-based recurrent model degrading far more gracefully under heavy measurement noise, the regime most relevant to shop-floor deployment, while handcrafted-feature classifiers collapse toward chance. Sensor ablation and attention entropy provide complementary interpretability: accelerometer channels dominate, $\omega_z$ is the most critical single channel, and cutting states elicit focused attention. INT8 ONNX inference (\SI{2.58}{\milli\second}/window, $3.85{\times}$ compression, \SI{100}{\percent} accuracy) provides over $2{,}000{\times}$ real-time headroom. These results establish that an inexpensive IMU coupled with an attention-based recurrent network delivers accurate, interpretable, and noise-robust state classification on a desktop CNC platform, providing a practical foundation for Industry~4.0 condition monitoring~\cite{lee2015cyber}.
+
+%% ============================================================================
+%% DATA AVAILABILITY
+%% ============================================================================
+\section*{Data Availability}
+The sensor dataset and training code used in this study will be made publicly available at \url{https://github.com/seacuello/cnc-operatingstate-lstm} upon publication.
+
+%% ============================================================================
+%% ACKNOWLEDGMENTS
+%% ============================================================================
+\section*{Acknowledgments}
+The author thanks the University of Rhode Island Department of Industrial Systems Engineering for the CR-1 mill, Arduino hardware, and research support.
+
+%% ============================================================================
+%% REFERENCES
+%% ============================================================================
+\bibliographystyle{asmeconf}
+\bibliography{references}
+
+\end{document}
